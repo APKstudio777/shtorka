@@ -15,6 +15,8 @@ It consists of two files:
 - `server.py` — the relay server, single SQLite database, no external services.
 - `client.py` — the terminal client, works on any device with Python 3.9+.
 
+Repository: **https://github.com/APKstudio777/shtorka**
+
 ---
 
 ## Table of contents
@@ -93,7 +95,7 @@ pkg update && pkg upgrade
 pkg install python git
 pip install pynacl rich
 
-git clone https://github.com/YOUR-NICK/shtorka.git
+git clone https://github.com/APKstudio777/shtorka.git
 cd shtorka
 ```
 
@@ -117,7 +119,7 @@ Debian / Ubuntu:
 sudo apt update
 sudo apt install python3 python3-pip git
 pip3 install pynacl rich
-git clone https://github.com/YOUR-NICK/shtorka.git
+git clone https://github.com/APKstudio777/shtorka.git
 cd shtorka
 ```
 
@@ -126,7 +128,7 @@ Fedora / RHEL:
 ```bash
 sudo dnf install python3 python3-pip git
 pip3 install pynacl rich
-git clone https://github.com/YOUR-NICK/shtorka.git
+git clone https://github.com/APKstudio777/shtorka.git
 cd shtorka
 ```
 
@@ -135,7 +137,7 @@ Arch:
 ```bash
 sudo pacman -S python python-pip git
 pip install pynacl rich
-git clone https://github.com/YOUR-NICK/shtorka.git
+git clone https://github.com/APKstudio777/shtorka.git
 cd shtorka
 ```
 
@@ -152,7 +154,7 @@ pip install pynacl rich
 ```bash
 brew install python git
 pip3 install pynacl rich
-git clone https://github.com/YOUR-NICK/shtorka.git
+git clone https://github.com/APKstudio777/shtorka.git
 cd shtorka
 ```
 
@@ -166,7 +168,7 @@ Then in **PowerShell** or **cmd**:
 
 ```powershell
 pip install pynacl rich
-git clone https://github.com/YOUR-NICK/shtorka.git
+git clone https://github.com/APKstudio777/shtorka.git
 cd shtorka
 ```
 
