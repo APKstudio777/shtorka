@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 If you find a security issue in shtorka, please **do not open a public issue**.
-Instead, email `security@YOUR-DOMAIN` (replace with your real address) with:
+Instead, email **faitalo17@gmail.com** with:
 
 - A description of the issue
 - Reproduction steps or a proof-of-concept
@@ -12,6 +12,9 @@ Instead, email `security@YOUR-DOMAIN` (replace with your real address) with:
 You can expect a first reply within **72 hours**. If the issue is valid, we aim
 to ship a fix within **30 days** and credit you in the release notes (unless
 you prefer otherwise).
+
+You can also open a private advisory at
+<https://github.com/APKstudio777/shtorka/security/advisories/new>.
 
 ---
 
