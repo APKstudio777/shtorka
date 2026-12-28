@@ -518,6 +518,7 @@ All configuration is via environment variables.
 | `SHTORKA_DB` | `shtorka.db` | Path to SQLite database |
 | `SHTORKA_CERT` | *(empty)* | Path to TLS certificate (PEM) |
 | `SHTORKA_KEY` | *(empty)* | Path to TLS private key (PEM) |
+| `SHTORKA_MAX_SKIP` | `1000` | Reserved for the future double ratchet (see [SECURITY.md](SECURITY.md)) |
 
 TLS is enabled only when **both** `SHTORKA_CERT` and `SHTORKA_KEY` are set.
 
@@ -526,6 +527,7 @@ TLS is enabled only when **both** `SHTORKA_CERT` and `SHTORKA_KEY` are set.
 | Variable | Default | Description |
 |---|---|---|
 | `SHTORKA_DIR` | `~/.shtorka` | Directory for `keys.json` and `history.db` |
+| `SHTORKA_MAX_SKIP` | `1000` | Reserved for the future double ratchet |
 
 ---
 
@@ -562,7 +564,13 @@ Android settings.
 
 Ordered roughly by impact.
 
-- [ ] **Forward secrecy** — implement a double ratchet (Signal protocol).
+- [ ] **Double ratchet with offline-friendly handling.** Plan is documented in
+      [SECURITY.md](SECURITY.md#planned-double-ratchet-not-yet-implemented):
+      `MAX_SKIP = 1000` (configurable via `SHTORKA_MAX_SKIP`), skipped-message-key
+      store bounded by both TTL and size, and an explicit session reset when the
+      gap exceeds `MAX_SKIP` instead of trying to derive through it. Queue
+      trimming on large gaps will be a combination of a hard server-side cap and
+      a client-driven `queue_ack` — see the open question in SECURITY.md.
 - [ ] **Key-based auth** — challenge-response instead of password login.
 - [ ] **Member removal / leave group**.
 - [ ] **Read receipts and typing indicators**.
@@ -572,6 +580,9 @@ Ordered roughly by impact.
       identity key at registration.
 - [ ] **Federation** — multiple servers exchanging messages.
 - [ ] **Notification support on Termux** via `termux-notification`.
+- [ ] **Server-side queue cap** — hard limit on how many offline messages are
+      stored per recipient, as a safety net independent of ratchet state.
+- [ ] **Replay protection** — sequence numbers / nonce tracking on the server.
 
 ---
 
