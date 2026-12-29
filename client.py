@@ -137,8 +137,6 @@ class Shtorka:
         self.pubkey_waiters = {}
         self.group_info_waiters = {}
         self.group_list_waiters = []
-        self.challenge_fut = None
-        self.auth_ok_fut = None
         self.running = True
 
     async def connect(self):
@@ -175,26 +173,27 @@ class Shtorka:
 
     async def authenticate(self, user):
         """Key-based auth using Ed25519 challenge-response."""
-        loop = asyncio.get_event_loop()
-        self.challenge_fut = loop.create_future()
-        self.auth_ok_fut = loop.create_future()
         await self.send({"type": "auth_init", "user": user})
         try:
-            challenge = await asyncio.wait_for(self.challenge_fut, 10.0)
+            r = await asyncio.wait_for(self.recv_one(), 10.0)
         except asyncio.TimeoutError:
             raise Exception("auth_init timed out")
-        if "error" in challenge:
-            raise Exception(challenge["error"])
-        nonce = bytes.fromhex(challenge["nonce"])
+        if r.get("type") == "error":
+            raise Exception(r.get("msg", "auth error"))
+        if r.get("type") != "auth_challenge":
+            raise Exception(f"unexpected response: {r}")
+        nonce = bytes.fromhex(r["nonce"])
         signature = self.ed_sk.sign(nonce + b"shtorka-auth-v1").signature
         await self.send({"type": "auth_response", "user": user,
                          "signature": signature.hex()})
         try:
-            ok = await asyncio.wait_for(self.auth_ok_fut, 10.0)
+            r = await asyncio.wait_for(self.recv_one(), 10.0)
         except asyncio.TimeoutError:
             raise Exception("auth_response timed out")
-        if "error" in ok:
-            raise Exception(ok["error"])
+        if r.get("type") == "error":
+            raise Exception(r.get("msg", "auth error"))
+        if r.get("type") != "auth_ok":
+            raise Exception(f"unexpected response: {r}")
         self.username = user
 
     async def get_pubkey(self, user):
@@ -244,7 +243,6 @@ class Shtorka:
             pk = PublicKey(base64.b64decode(m["pubkey"]))
             payloads[m["user"]] = base64.b64encode(
                 Box(self.sk, pk).encrypt(text.encode())).decode()
-        # single counter per group send; per-recipient counters are not tracked
         counter = self.hist.next_sent_counter(group)
         await self.send({"type": "group_msg", "group": group,
                          "payloads": payloads,
@@ -270,12 +268,6 @@ class Shtorka:
                 for fut in self.group_list_waiters:
                     if not fut.done(): fut.set_result(m["groups"])
                 self.group_list_waiters = []
-            elif t == "auth_challenge":
-                if self.challenge_fut and not self.challenge_fut.done():
-                    self.challenge_fut.set_result(m)
-            elif t == "auth_ok":
-                if self.auth_ok_fut and not self.auth_ok_fut.done():
-                    self.auth_ok_fut.set_result(m)
             elif t == "error":
                 msg = m.get("msg", "?")
                 for u, futs in list(self.pubkey_waiters.items()):
@@ -285,10 +277,6 @@ class Shtorka:
                 for g, f in list(self.group_info_waiters.items()):
                     if not f.done(): f.set_exception(Exception(msg))
                 self.group_info_waiters.clear()
-                if self.challenge_fut and not self.challenge_fut.done():
-                    self.challenge_fut.set_result({"error": msg})
-                if self.auth_ok_fut and not self.auth_ok_fut.done():
-                    self.auth_ok_fut.set_result({"error": msg})
                 console.print(f"[red]server: {msg}[/]")
             elif t == "pong":
                 pass
