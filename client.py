@@ -1,26 +1,24 @@
 #!/usr/bin/env python3
-"""shtorka client."""
+"""shtorka client 0.2.0."""
 import asyncio, json, sys, os, base64, hashlib, sqlite3, time, ssl, argparse
 from pathlib import Path
 from nacl.public import PrivateKey, PublicKey, Box
+from nacl.signing import SigningKey
 
 try:
     from rich.console import Console
     console = Console()
-    HAS_RICH = True
 except ImportError:
-    HAS_RICH = False
     class Console:
         def print(self, *a, **k):
             txt = " ".join(str(x) for x in a)
-            txt = txt.replace("[green]", "").replace("[/]", "").replace("[/green]", "")
-            txt = txt.replace("[red]", "").replace("[/red]", "")
-            txt = txt.replace("[blue]", "").replace("[/blue]", "")
-            txt = txt.replace("[cyan]", "").replace("[/cyan]", "")
-            txt = txt.replace("[yellow]", "").replace("[/yellow]", "")
-            txt = txt.replace("[dim]", "").replace("[/dim]", "")
+            for tag in ("[green]", "[/green]", "[red]", "[/red]", "[blue]", "[/blue]",
+                        "[cyan]", "[/cyan]", "[yellow]", "[/yellow]", "[dim]", "[/dim]"):
+                txt = txt.replace(tag, "")
             print(txt)
     console = Console()
+
+__version__ = "0.2.0"
 
 DATA_DIR = Path(os.environ.get("SHTORKA_DIR", os.path.expanduser("~/.shtorka")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -28,18 +26,34 @@ KEYS_FILE = DATA_DIR / "keys.json"
 HISTORY_FILE = DATA_DIR / "history.db"
 
 def load_or_create_keys():
+    """Returns (x25519_sk, ed25519_sk). Upgrades old files automatically."""
     if KEYS_FILE.exists():
         d = json.loads(KEYS_FILE.read_text())
-        return PrivateKey(base64.b64decode(d["priv"]))
-    sk = PrivateKey.generate()
+        x_sk = PrivateKey(base64.b64decode(d["priv"]))
+        if "ed_priv" in d:
+            ed_sk = SigningKey(base64.b64decode(d["ed_priv"]))
+            return x_sk, ed_sk
+        console.print("[yellow]upgrading keys.json: generating Ed25519 key[/]")
+        ed_sk = SigningKey.generate()
+        d["ed_priv"] = base64.b64encode(bytes(ed_sk)).decode()
+        d["ed_pub"]  = base64.b64encode(bytes(ed_sk.verify_key)).decode()
+        KEYS_FILE.write_text(json.dumps(d))
+        try: KEYS_FILE.chmod(0o600)
+        except: pass
+        console.print("[yellow]note: your account may need re-registration[/]")
+        return x_sk, ed_sk
+    x_sk = PrivateKey.generate()
+    ed_sk = SigningKey.generate()
     KEYS_FILE.write_text(json.dumps({
-        "priv": base64.b64encode(bytes(sk)).decode(),
-        "pub":  base64.b64encode(bytes(sk.public_key)).decode(),
+        "priv":     base64.b64encode(bytes(x_sk)).decode(),
+        "pub":      base64.b64encode(bytes(x_sk.public_key)).decode(),
+        "ed_priv":  base64.b64encode(bytes(ed_sk)).decode(),
+        "ed_pub":   base64.b64encode(bytes(ed_sk.verify_key)).decode(),
     }))
     try: KEYS_FILE.chmod(0o600)
     except: pass
     console.print(f"[green]new identity saved to {KEYS_FILE}[/]")
-    return sk
+    return x_sk, ed_sk
 
 def safety_number(pk1_bytes, pk2_bytes):
     a, b = sorted([pk1_bytes, pk2_bytes])
@@ -55,6 +69,8 @@ class History:
             peer TEXT, direction TEXT, body TEXT, ts INTEGER, group_name TEXT);
         CREATE TABLE IF NOT EXISTS pubkeys(
             username TEXT PRIMARY KEY, pubkey TEXT, safety TEXT, first_seen INTEGER);
+        CREATE TABLE IF NOT EXISTS sessions(
+            peer TEXT PRIMARY KEY, sent_counter INTEGER, received_counter INTEGER);
         """)
         self.db.commit()
 
@@ -83,19 +99,46 @@ class History:
         self.db.commit()
         return True
 
+    def next_sent_counter(self, peer):
+        row = self.db.execute(
+            "SELECT sent_counter FROM sessions WHERE peer=?", (peer,)).fetchone()
+        c = (row[0] if row else 0) + 1
+        self.db.execute(
+            "INSERT INTO sessions(peer,sent_counter,received_counter) VALUES(?,?,0) "
+            "ON CONFLICT(peer) DO UPDATE SET sent_counter=?",
+            (peer, c, c))
+        self.db.commit()
+        return c
+
+    def check_and_update_received(self, peer, counter):
+        """Returns True if this counter is new (accept), False if replay (drop)."""
+        if counter <= 0:
+            return True   # old server queue has counter=0, don't drop
+        row = self.db.execute(
+            "SELECT received_counter FROM sessions WHERE peer=?", (peer,)).fetchone()
+        last = row[0] if row else 0
+        if counter <= last:
+            return False
+        self.db.execute(
+            "INSERT INTO sessions(peer,sent_counter,received_counter) VALUES(?,0,?) "
+            "ON CONFLICT(peer) DO UPDATE SET received_counter=?",
+            (peer, counter, counter))
+        self.db.commit()
+        return True
+
 class Shtorka:
     def __init__(self, host, port, use_tls=False):
         self.host, self.port, self.use_tls = host, port, use_tls
-        self.sk = load_or_create_keys()
+        self.sk, self.ed_sk = load_or_create_keys()
         self.pk = self.sk.public_key
         self.username = None
-        self.password = None
-        self.register = False
         self.reader = self.writer = None
         self.hist = History()
         self.pubkey_waiters = {}
         self.group_info_waiters = {}
         self.group_list_waiters = []
+        self.challenge_fut = None
+        self.auth_ok_fut = None
         self.running = True
 
     async def connect(self):
@@ -112,7 +155,7 @@ class Shtorka:
             self.writer.write((json.dumps(obj) + "\n").encode())
             await self.writer.drain()
         except Exception as e:
-            console.print(f"[red]send error: {e}")
+            console.print(f"[red]send error: {e}[/]")
 
     async def recv_one(self):
         line = await self.reader.readline()
@@ -120,20 +163,39 @@ class Shtorka:
             raise ConnectionError("eof")
         return json.loads(line)
 
-    async def authenticate(self, user, pw, register=False):
-        pk_b64 = base64.b64encode(bytes(self.pk)).decode()
-        if register:
-            await self.send({"type": "register", "user": user, "pass": pw,
-                             "pubkey": pk_b64})
-            r = await self.recv_one()
-            if r.get("type") != "ok":
-                raise Exception(r.get("msg", "register failed"))
-        await self.send({"type": "login", "user": user, "pass": pw})
+    async def register(self, user, pw):
+        await self.send({
+            "type": "register", "user": user, "pass": pw,
+            "pubkey": base64.b64encode(bytes(self.pk)).decode(),
+            "sign_pubkey": bytes(self.ed_sk.verify_key).hex(),
+        })
         r = await self.recv_one()
         if r.get("type") != "ok":
-            raise Exception(r.get("msg", "login failed"))
+            raise Exception(r.get("msg", "register failed"))
+
+    async def authenticate(self, user):
+        """Key-based auth using Ed25519 challenge-response."""
+        loop = asyncio.get_event_loop()
+        self.challenge_fut = loop.create_future()
+        self.auth_ok_fut = loop.create_future()
+        await self.send({"type": "auth_init", "user": user})
+        try:
+            challenge = await asyncio.wait_for(self.challenge_fut, 10.0)
+        except asyncio.TimeoutError:
+            raise Exception("auth_init timed out")
+        if "error" in challenge:
+            raise Exception(challenge["error"])
+        nonce = bytes.fromhex(challenge["nonce"])
+        signature = self.ed_sk.sign(nonce + b"shtorka-auth-v1").signature
+        await self.send({"type": "auth_response", "user": user,
+                         "signature": signature.hex()})
+        try:
+            ok = await asyncio.wait_for(self.auth_ok_fut, 10.0)
+        except asyncio.TimeoutError:
+            raise Exception("auth_response timed out")
+        if "error" in ok:
+            raise Exception(ok["error"])
         self.username = user
-        self.password = pw
 
     async def get_pubkey(self, user):
         fut = asyncio.get_event_loop().create_future()
@@ -167,8 +229,10 @@ class Shtorka:
             console.print(f"[dim]new contact {to}, safety: {safety}[/]")
         enc = base64.b64encode(
             Box(self.sk, PublicKey(to_pk_bytes)).encrypt(text.encode())).decode()
+        counter = self.hist.next_sent_counter(to)
         await self.send({"type": "msg", "to": to, "body": enc,
-                         "pubkey": base64.b64encode(bytes(self.pk)).decode()})
+                         "pubkey": base64.b64encode(bytes(self.pk)).decode(),
+                         "counter": counter})
         self.hist.add(to, "out", text, int(time.time()))
         console.print(f"[blue]→ {to}:[/] {text}")
 
@@ -180,9 +244,12 @@ class Shtorka:
             pk = PublicKey(base64.b64decode(m["pubkey"]))
             payloads[m["user"]] = base64.b64encode(
                 Box(self.sk, pk).encrypt(text.encode())).decode()
+        # single counter per group send; per-recipient counters are not tracked
+        counter = self.hist.next_sent_counter(group)
         await self.send({"type": "group_msg", "group": group,
                          "payloads": payloads,
-                         "pubkey": base64.b64encode(bytes(self.pk)).decode()})
+                         "pubkey": base64.b64encode(bytes(self.pk)).decode(),
+                         "counter": counter})
         self.hist.add(group, "out", text, int(time.time()), group=group)
         console.print(f"[green]#{group}:[/] {text}")
 
@@ -203,6 +270,12 @@ class Shtorka:
                 for fut in self.group_list_waiters:
                     if not fut.done(): fut.set_result(m["groups"])
                 self.group_list_waiters = []
+            elif t == "auth_challenge":
+                if self.challenge_fut and not self.challenge_fut.done():
+                    self.challenge_fut.set_result(m)
+            elif t == "auth_ok":
+                if self.auth_ok_fut and not self.auth_ok_fut.done():
+                    self.auth_ok_fut.set_result(m)
             elif t == "error":
                 msg = m.get("msg", "?")
                 for u, futs in list(self.pubkey_waiters.items()):
@@ -212,12 +285,20 @@ class Shtorka:
                 for g, f in list(self.group_info_waiters.items()):
                     if not f.done(): f.set_exception(Exception(msg))
                 self.group_info_waiters.clear()
+                if self.challenge_fut and not self.challenge_fut.done():
+                    self.challenge_fut.set_result({"error": msg})
+                if self.auth_ok_fut and not self.auth_ok_fut.done():
+                    self.auth_ok_fut.set_result({"error": msg})
                 console.print(f"[red]server: {msg}[/]")
             elif t == "pong":
                 pass
 
     def handle_incoming(self, m):
         sender = m["from"]; body = m["body"]; group = m.get("group")
+        counter = m.get("counter", 0)
+        if not self.hist.check_and_update_received(sender, counter):
+            console.print(f"[yellow]replay dropped from {sender} (counter={counter})[/]")
+            return
         try:
             sender_pk_bytes = base64.b64decode(m["pubkey"])
             sender_pk = PublicKey(sender_pk_bytes)
@@ -249,7 +330,8 @@ class Shtorka:
             if line in ("/quit", "/q"): return
             if line == "/who":
                 console.print(f"you: {self.username}")
-                console.print(f"your safety: {base64.b64encode(bytes(self.pk)).decode()[:16]}...")
+                console.print(f"x25519 pub: {base64.b64encode(bytes(self.pk)).decode()[:16]}...")
+                console.print(f"ed25519 pub: {bytes(self.ed_sk.verify_key).hex()[:16]}...")
                 continue
             if line.startswith("/to "):
                 parts = line.split(" ", 2)
@@ -310,12 +392,18 @@ class Shtorka:
             console.print("[dim]commands: /to /g /gcreate /gadd /groups /verify /h /who /q[/]")
 
     async def run(self):
-        # authenticate once before loop
         await self.connect()
         user = input("username: ").strip().lower()
-        pw   = input("password: ")
-        reg  = (input("register? [y/N]: ").strip().lower().startswith("y"))
-        await self.authenticate(user, pw, register=reg)
+        action = input("register or login [login]: ").strip().lower() or "login"
+        try:
+            if action.startswith("r"):
+                pw = input("password (for account recovery reference): ")
+                await self.register(user, pw)
+                console.print("[green]registered[/]")
+            await self.authenticate(user)
+        except Exception as e:
+            console.print(f"[red]auth failed: {e}[/]")
+            return
         console.print(f"[green]logged in as {self.username}[/]")
         console.print("[dim]/to user msg | /g group msg | /groups | /verify user | /q[/]")
 
@@ -328,18 +416,17 @@ class Shtorka:
                 for t in pending: t.cancel()
                 if inp in done:
                     self.running = False; break
-                # recv died → reconnect
                 console.print("[yellow]connection lost, reconnecting...[/]")
                 await asyncio.sleep(3)
                 await self.connect()
-                await self.authenticate(self.username, self.password)
+                await self.authenticate(self.username)
                 console.print(f"[green]reconnected as {self.username}[/]")
             except Exception as e:
                 console.print(f"[red]loop error: {e}[/]")
                 await asyncio.sleep(3)
                 try:
                     await self.connect()
-                    await self.authenticate(self.username, self.password)
+                    await self.authenticate(self.username)
                     console.print("[green]reconnected[/]")
                 except Exception as e2:
                     console.print(f"[red]still failing: {e2}[/]")
@@ -351,7 +438,8 @@ def main():
     ap = argparse.ArgumentParser(description="shtorka private messenger")
     ap.add_argument("host", nargs="?", default="127.0.0.1")
     ap.add_argument("port", nargs="?", type=int, default=8888)
-    ap.add_argument("--tls", action="store_true", help="connect with TLS")
+    ap.add_argument("--tls", action="store_true")
+    ap.add_argument("--version", action="version", version=f"shtorka {__version__}")
     args = ap.parse_args()
     try:
         asyncio.run(Shtorka(args.host, args.port, args.tls).run())
