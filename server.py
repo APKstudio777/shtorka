@@ -1,26 +1,45 @@
 #!/usr/bin/env python3
-"""shtorka server — self-hosted private messenger."""
+"""shtorka server 0.2.0 — self-hosted private messenger."""
 import asyncio, json, sqlite3, hashlib, secrets, time, ssl, os, logging
+from collections import defaultdict
+from nacl.signing import VerifyKey
+from nacl.exceptions import BadSignatureError
+
+__version__ = "0.2.0"
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
 log = logging.getLogger("shtorka")
 
-DB_PATH = os.environ.get("SHTORKA_DB", "shtorka.db")
-HOST    = os.environ.get("SHTORKA_HOST", "0.0.0.0")
-PORT    = int(os.environ.get("SHTORKA_PORT", "8888"))
-CERT    = os.environ.get("SHTORKA_CERT", "")
-KEY     = os.environ.get("SHTORKA_KEY", "")
+DB_PATH          = os.environ.get("SHTORKA_DB", "shtorka.db")
+HOST             = os.environ.get("SHTORKA_HOST", "0.0.0.0")
+PORT             = int(os.environ.get("SHTORKA_PORT", "8888"))
+CERT             = os.environ.get("SHTORKA_CERT", "")
+KEY              = os.environ.get("SHTORKA_KEY", "")
+MAX_QUEUE        = int(os.environ.get("SHTORKA_MAX_QUEUE", "10000"))
+RATE_WINDOW      = int(os.environ.get("SHTORKA_RATE_WINDOW", "600"))
+RATE_REGISTER    = int(os.environ.get("SHTORKA_RATE_REGISTER", "5"))
+RATE_AUTH        = int(os.environ.get("SHTORKA_RATE_AUTH", "10"))
+RATE_MSG         = int(os.environ.get("SHTORKA_RATE_MSG", "60"))
+RATE_MSG_WINDOW  = int(os.environ.get("SHTORKA_RATE_MSG_WINDOW", "60"))
+AUTH_TIMEOUT     = int(os.environ.get("SHTORKA_AUTH_TIMEOUT", "30"))
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.executescript("""
 CREATE TABLE IF NOT EXISTS users(
-    username TEXT PRIMARY KEY, salt TEXT NOT NULL, pw_hash TEXT NOT NULL,
-    pubkey TEXT NOT NULL, created INTEGER NOT NULL);
+    username TEXT PRIMARY KEY,
+    salt TEXT NOT NULL,
+    pw_hash TEXT NOT NULL,
+    pubkey TEXT NOT NULL,
+    sign_pubkey TEXT,
+    created INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS messages(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT, recipient TEXT,
-    body TEXT, sender_pubkey TEXT, ts INTEGER, group_name TEXT);
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender TEXT, recipient TEXT, body TEXT,
+    sender_pubkey TEXT, ts INTEGER, group_name TEXT
+);
 CREATE TABLE IF NOT EXISTS groups(
     name TEXT PRIMARY KEY, owner TEXT, created INTEGER);
 CREATE TABLE IF NOT EXISTS group_members(
@@ -29,11 +48,30 @@ CREATE TABLE IF NOT EXISTS group_members(
 db.commit()
 
 db_lock = asyncio.Lock()
-clients = {}  # username -> StreamWriter
+clients = {}             # username -> StreamWriter
+challenges = {}          # (ip, username) -> (nonce_bytes, expires_ts)
+rate_buckets = defaultdict(lambda: [0.0, 0.0])   # (ip|user, action) -> [tokens, last_refill]
+
+# ---------- helpers ----------
 
 def hash_pw(pw, salt_hex):
     return hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt_hex),
                           n=2**14, r=8, p=1, dklen=32).hex()
+
+def check_rate(key, action, limit, window):
+    """Token bucket. Returns True if allowed, False if rate limited."""
+    full_key = (key, action)
+    now = time.time()
+    tokens, last = rate_buckets[full_key]
+    if last == 0:
+        tokens = float(limit)
+    else:
+        tokens = min(float(limit), tokens + (now - last) * (limit / window))
+    rate_buckets[full_key] = [tokens, now]
+    if tokens >= 1.0:
+        rate_buckets[full_key][0] = tokens - 1.0
+        return True
+    return False
 
 async def send(w, obj):
     try:
@@ -60,61 +98,118 @@ async def deliver(user, msg):
         await send(w, msg); return True
     return False
 
-async def route_msg(sender, recipient, body, sender_pubkey, group=None):
+async def enqueue(sender, recipient, body, sender_pubkey, group=None):
+    """Insert into offline queue, dropping oldest if cap is exceeded."""
+    count = (await f1("SELECT COUNT(*) FROM messages WHERE recipient=?", (recipient,)))[0]
+    if count >= MAX_QUEUE:
+        oldest = await f1("SELECT id FROM messages WHERE recipient=? ORDER BY id LIMIT 1",
+                          (recipient,))
+        if oldest:
+            await q("DELETE FROM messages WHERE id=?", (oldest[0],))
+            log.warning(f"queue cap hit for {recipient}, dropped oldest msg id={oldest[0]}")
+    await q("INSERT INTO messages(sender,recipient,body,sender_pubkey,ts,group_name) "
+            "VALUES(?,?,?,?,?,?)",
+            (sender, recipient, body, sender_pubkey, int(time.time()), group))
+
+async def route_msg(sender, recipient, body, sender_pubkey, counter, group=None):
     msg = {"type": "msg", "from": sender, "to": recipient, "body": body,
-           "pubkey": sender_pubkey, "ts": int(time.time())}
+           "pubkey": sender_pubkey, "counter": counter, "ts": int(time.time())}
     if group: msg["group"] = group
     if not await deliver(recipient, msg):
-        await q("INSERT INTO messages(sender,recipient,body,sender_pubkey,ts,group_name) "
-                "VALUES(?,?,?,?,?,?)",
-                (sender, recipient, body, sender_pubkey, int(time.time()), group))
+        await enqueue(sender, recipient, body, sender_pubkey, group)
+
+# ---------- connection handler ----------
 
 async def handle(reader, writer):
     username = None
     peer = writer.get_extra_info("peername")
-    log.info(f"conn from {peer}")
+    ip = peer[0] if peer else "unknown"
+    log.info(f"conn from {ip}")
+
     try:
         while True:
             line = await reader.readline()
-            if not line: break
+            if not line:
+                break
             try:
                 m = json.loads(line)
             except Exception:
                 continue
             t = m.get("type")
 
+            # ---------- unauthenticated ----------
+
             if t == "register":
+                if not check_rate(ip, "register", RATE_REGISTER, RATE_WINDOW):
+                    await send(writer, {"type": "error", "msg": "rate limit, retry later"})
+                    continue
                 user = (m.get("user") or "").strip().lower()
                 pw   = m.get("pass") or ""
                 pk   = m.get("pubkey") or ""
-                if not user or not pw or not pk or len(user) > 32:
+                spk  = m.get("sign_pubkey") or ""
+                if not user or not pw or not pk or not spk or len(user) > 32:
                     await send(writer, {"type": "error", "msg": "bad fields"}); continue
                 if await f1("SELECT 1 FROM users WHERE username=?", (user,)):
                     await send(writer, {"type": "error", "msg": "user exists"}); continue
+                try:
+                    VerifyKey(bytes.fromhex(spk))
+                except Exception:
+                    await send(writer, {"type": "error", "msg": "bad sign_pubkey"}); continue
                 salt = secrets.token_hex(16)
-                await q("INSERT INTO users VALUES(?,?,?,?,?)",
-                        (user, salt, hash_pw(pw, salt), pk, int(time.time())))
+                await q("INSERT INTO users(username,salt,pw_hash,pubkey,sign_pubkey,created) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (user, salt, hash_pw(pw, salt), pk, spk, int(time.time())))
                 log.info(f"register {user}")
                 await send(writer, {"type": "ok"})
 
-            elif t == "login":
+            elif t == "auth_init":
+                if not check_rate(ip, "auth_init", RATE_AUTH, RATE_WINDOW):
+                    await send(writer, {"type": "error", "msg": "rate limit"})
+                    continue
                 user = (m.get("user") or "").strip().lower()
-                pw   = m.get("pass") or ""
-                row  = await f1("SELECT salt,pw_hash FROM users WHERE username=?", (user,))
-                if not row or hash_pw(pw, row[0]) != row[1]:
-                    await send(writer, {"type": "error", "msg": "bad login"}); continue
+                row = await f1("SELECT sign_pubkey FROM users WHERE username=?", (user,))
+                if not row or not row[0]:
+                    await send(writer, {"type": "error",
+                                        "msg": "no such user or no sign_pubkey (re-register)"})
+                    continue
+                nonce = secrets.token_bytes(32)
+                challenges[(ip, user)] = (nonce, time.time() + AUTH_TIMEOUT)
+                await send(writer, {"type": "auth_challenge",
+                                    "nonce": nonce.hex()})
+
+            elif t == "auth_response":
+                user = (m.get("user") or "").strip().lower()
+                sig_hex = m.get("signature") or ""
+                key = (ip, user)
+                if key not in challenges:
+                    await send(writer, {"type": "error", "msg": "no challenge"}); continue
+                nonce, expires = challenges.pop(key)
+                if time.time() > expires:
+                    await send(writer, {"type": "error", "msg": "challenge expired"}); continue
+                row = await f1("SELECT sign_pubkey FROM users WHERE username=?", (user,))
+                if not row or not row[0]:
+                    await send(writer, {"type": "error", "msg": "no sign_pubkey"}); continue
+                try:
+                    vk = VerifyKey(bytes.fromhex(row[0]))
+                    vk.verify(nonce + b"shtorka-auth-v1", bytes.fromhex(sig_hex))
+                except BadSignatureError:
+                    await send(writer, {"type": "error", "msg": "bad signature"}); continue
+                except Exception as e:
+                    await send(writer, {"type": "error", "msg": f"auth error: {e}"}); continue
                 username = user
                 clients[username] = writer
-                await send(writer, {"type": "ok"})
+                await send(writer, {"type": "auth_ok", "user": username})
                 rows = await f("SELECT sender,recipient,body,sender_pubkey,ts,group_name "
                                "FROM messages WHERE recipient=? ORDER BY id", (user,))
                 for s, r, b, p, ts, g in rows:
                     item = {"type": "msg", "from": s, "to": r, "body": b,
-                            "pubkey": p, "ts": ts}
+                            "pubkey": p, "ts": ts, "counter": 0}
                     if g: item["group"] = g
                     await send(writer, item)
                 await q("DELETE FROM messages WHERE recipient=?", (user,))
-                log.info(f"login {user}")
+                log.info(f"auth {user}")
+
+            # ---------- authenticated ----------
 
             elif t == "pubkey":
                 user = (m.get("user") or "").lower()
@@ -127,8 +222,11 @@ async def handle(reader, writer):
             elif t == "msg":
                 if not username:
                     await send(writer, {"type": "error", "msg": "not authed"}); continue
+                if not check_rate(username, "msg", RATE_MSG, RATE_MSG_WINDOW):
+                    await send(writer, {"type": "error", "msg": "rate limit"}); continue
                 to = (m.get("to") or "").lower()
-                await route_msg(username, to, m["body"], m["pubkey"])
+                counter = int(m.get("counter", 0))
+                await route_msg(username, to, m["body"], m["pubkey"], counter)
                 await send(writer, {"type": "msg_sent", "to": to})
 
             elif t == "group_create":
@@ -178,6 +276,8 @@ async def handle(reader, writer):
 
             elif t == "group_msg":
                 if not username: continue
+                if not check_rate(username, "msg", RATE_MSG, RATE_MSG_WINDOW):
+                    await send(writer, {"type": "error", "msg": "rate limit"}); continue
                 g = (m.get("group") or "").lower()
                 if not await f1("SELECT 1 FROM group_members WHERE group_name=? AND username=?",
                                 (g, username)):
@@ -188,10 +288,13 @@ async def handle(reader, writer):
                     if member == username: continue
                     if member in payloads:
                         await route_msg(username, member, payloads[member],
-                                        m["pubkey"], group=g)
+                                        m["pubkey"], int(m.get("counter", 0)), group=g)
 
             elif t == "ping":
                 await send(writer, {"type": "pong"})
+
+            elif t == "version":
+                await send(writer, {"type": "version", "version": __version__})
 
     except Exception as e:
         log.exception(f"handle error: {e}")
@@ -209,7 +312,7 @@ async def main():
         ssl_ctx.load_cert_chain(CERT, KEY)
         log.info("TLS enabled")
     srv = await asyncio.start_server(handle, HOST, PORT, ssl=ssl_ctx)
-    log.info(f"shtorka server on {HOST}:{PORT}")
+    log.info(f"shtorka server {__version__} on {HOST}:{PORT}")
     async with srv:
         await srv.serve_forever()
 
